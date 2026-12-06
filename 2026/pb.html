@@ -33,11 +33,17 @@ created: Jan 5, 2026
 <body>
 
 <div style="text-align:center">
+    <h1 style="color:#eee;font-size:18px;font-weight:400;margin-bottom:8px"></h1>
     <button id="start">Start Audio Capture</button><br>
     <pre id="message"></pre><br>
     <canvas id="canvas" width="1200" height="600"></canvas><br>
+    <div style="display:flex;align-items:center;gap:10px;justify-content:center;margin-top:8px">
+    <span id="nowTrack" style="color:#aaa;font-size:13px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+    <audio id="player" controls style="width:360px"></audio>
+</div><br>
 </div>
 
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 <script>
 const startBtn = document.getElementById("start");
 const canvas = document.getElementById("canvas");
@@ -45,12 +51,25 @@ const ctx = canvas.getContext("2d");
 const message = document.getElementById("message")
 
 const audioContext = new AudioContext({});
+const playbackCtx = new AudioContext({ latencyHint: 'playback' });
 
 const analyser = audioContext.createAnalyser();
 analyser.fftSize = 2048;
 analyser.smoothingTimeConstant = 0.25
 const freqData = new Float32Array(analyser.frequencyBinCount);
 const slowFreq = new Float32Array(analyser.frequencyBinCount);
+
+const delayNode = playbackCtx.createDelay(0.5);
+delayNode.delayTime.value = 0.15;
+delayNode.connect(playbackCtx.destination);
+
+const outOsc = audioContext.createOscillator();
+outOsc.type = "square";
+outOsc.frequency.value = 200
+const outGain = audioContext.createGain();
+outGain.gain.value = 0
+outOsc.connect(outGain).connect(audioContext.destination);
+outOsc.start();
 
 function dbToLinear(db) {
     return Math.pow(10, db / 20);
@@ -63,20 +82,27 @@ let started = false
 async function startCapture(){
     if(started) return
     try {
-        const stream = await navigator.mediaDevices.getDisplayMedia({
+        /*const stream = await navigator.mediaDevices.getDisplayMedia({
             video: true,
             audio: true,
             selfBrowserSurface:"include"
         });
+        for(let t of stream.getTracks()){
+            if(t.kind !== "audio") t.stop()
+        }
 
         let source = audioContext.createMediaStreamSource(stream);
-        source.connect(analyser);
+        source.connect(analyser);*/
 
-        await initConn()
+        const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tempStream.getTracks().forEach((track) => track.stop());
 
+        await updateOutput()
+        
         audioContext.resume()
         updateAudio();
         started = true
+        startMusic()
     } catch (err) {
         alert("Audio capture failed: " + err.message);
     }
@@ -84,13 +110,15 @@ async function startCapture(){
 
 startBtn.onclick = startCapture
 
-let conn = null
-async function initConn(){
-    conn = new WebSocket("ws://localhost:8765")
-    await new Promise((resolve) => {conn.onopen=resolve; conn.onerror=resolve})
-    if(conn.readyState === conn.OPEN) message.textContent = "connected"
-    else conn = null
+async function updateOutput(){
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const audioOutput = devices.find((device) => device.kind === "audiooutput" && device.label.includes("phone"))
+    await audioContext.setSinkId(audioOutput ? audioOutput.deviceId : {type:"none"})
+    message.textContent = audioOutput ? "connected" : "not connected"
+    const playbackOutput = devices.find((device) => device.kind === "audiooutput" && device.label.includes("peaker"))
+    await playbackCtx.setSinkId(playbackOutput ? playbackOutput.deviceId : "")
 }
+navigator.mediaDevices.ondevicechange = updateOutput
 
 let fastLoudness = 0, slowLoudness = 0
 let avgLowBeat = 0, avgHighBeat = 0
@@ -110,9 +138,9 @@ function updateAudio() {
         let freq = freqData[i] = dbToLinear(freqData[i])
         if(i < lowEnd) lowVolume += freq
         else highVolume += freq
-        slowFreq[i] += (freq - slowFreq[i]) * 0.4
+        slowFreq[i] += (freq - slowFreq[i]) * (freq > slowFreq[i] ? 0.1 : 0.02)
         let change = freq - slowFreq[i]
-        if (change > slowFreq[i] * 0.15){
+        if (change > slowFreq[i] * 0.25){
             if(i < lowEnd) lowSum += change
             else highSum += change
         }
@@ -120,8 +148,8 @@ function updateAudio() {
 
     let lowBeat = max(lowSum,0)*100
     let highBeat = max(highSum,0)*100
-    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * (avgLowBeat<lowBeat?0.1:0.05)
-    avgHighBeat += (max(highBeat,1)-avgHighBeat) * (avgHighBeat<highBeat?0.1:0.05)
+    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * 0.05//(avgLowBeat<lowBeat?0.1:0.05)
+    avgHighBeat += (max(highBeat,1)-avgHighBeat) * 0.05//(avgHighBeat<highBeat?0.1:0.05)
     lowBeat /= avgLowBeat
     highBeat /= avgHighBeat
 
@@ -134,12 +162,9 @@ function updateAudio() {
         nextRandomBeat = Math.random()*40+20
         randomBeatTimer = -Math.random()*10 // beat lasts for random amount of time
     }
-    let highBeat_randomBeat = (randomBeatTimer < 0 && -randomBeatTimer%4<2) ? 0.85 : highBeat
+    let highBeat_randomBeat = (randomBeatTimer < 0 && -randomBeatTimer%2<1) ? 0.85 : highBeat
 
-    if(conn){
-        let b = (lowBeat+highBeat_randomBeat)*0.35
-        conn.send(b+","+b)
-    }
+    outGain.gain.value = (lowBeat+highBeat_randomBeat)*0.35
 
     if(shown && !document.hidden){
     // Draw
@@ -163,8 +188,8 @@ function updateAudio() {
         ctx.fillRect(0,i,(freqData[i]-slowFreq[i])*10000,1)
     }*/
 
-	//drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#a55");
-	//drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#55a");
+	drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#a55");
+    drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#55a");
     }
 	
 
@@ -221,18 +246,86 @@ function drawChangingCircles(beat, baseHue, offset=0) {
   //ctx.shadowBlur = 0
 }
 
+// === music from sc3.maid.zone ===
+const player = document.getElementById('player');
+let playlist = [];
+let playlistIndex = 0;
+let playerSource = null;
+let hls = null;
 
-message.textContent = `cd ${location.pathname.substring(0,location.pathname.lastIndexOf("/"))}; source .venv/bin/activate; python a.py`
+player.addEventListener('play', () => {
+  audioContext.resume();
+  playbackCtx.resume();
+});
 
+let offset = 0
+async function searchTracks(query) {
+  const r = await fetch('https://sc3.maid.zone/_/api/v2/search/tracks?q=' + encodeURIComponent(query) + '&limit=50&offset='+offset);
+  offset+=50
+  let tracks = (await r.json()).collection || []
+  tracks = tracks.filter(r => r.duration<6*60*1000);
+  for (let i = tracks.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
+  }
+  for(let t of tracks) playlist.push(t)
+}
+
+function loadHls(url) {
+  if (hls) { hls.destroy(); hls = null; }
+  hls = new Hls();
+  hls.loadSource(url);
+  hls.attachMedia(player);
+  player.onended = playNext
+  player.onerror = playNext
+  player.play().catch(() => {});
+  hls.on(Hls.Events.ERROR, (e, data) => {
+    if (data.fatal) playNext();
+  });
+}
+
+async function startMusic() {
+  await searchTracks('Ambient Techno', 20);
+  playlistIndex = 0;
+  if (!playerSource) {
+    // playback context — audio output
+    playerSource = playbackCtx.createMediaElementSource(player);
+    playerSource.connect(delayNode);
+    // bridge to visualizer context via MediaStream
+    const dest = playbackCtx.createMediaStreamDestination();
+    playerSource.connect(dest);
+    const bridge = audioContext.createMediaStreamSource(dest.stream);
+    bridge.connect(analyser);
+    if(navigator.mediaSession&&navigator.mediaSession.setActionHandler) navigator.mediaSession.setActionHandler("nexttrack", playNext);
+  }
+  playCurrent();
+}
+
+function playCurrent() {
+  const t = playlist[playlistIndex];
+  if (!t) return;
+  const userPerm = t.user && t.user.permalink;
+  if (!userPerm || !t.permalink) return;
+  document.getElementById('nowTrack').textContent = t.title + ' — ' + (t.user.username || '');
+  loadHls('https://sc3.maid.zone/_/api/hls/' + userPerm + '/' + t.permalink);
+}
+
+function playNext() {
+  playlistIndex++;
+  if (playlistIndex >= playlist.length - 3) {
+    searchTracks('ambient')
+  }
+  playCurrent();
+}
 
 function goto(x){document.querySelector('#browser').src=x; startCapture()}
 </script>
 
-<div style="position:absolute; left:0; bottom:0">
+<!--<div style="position:absolute; left:0; bottom:0">
 <button onclick="goto('https://bandcamp.com/EmbeddedPlayer/album=944225423/size=large/')">e</button>
 <br>
 <iframe id="browser" width="150" height="400" style="border:none" referrerpolicy="no-referrer"></iframe><br>
-</div>
+</div>-->
 
 </body>
 </html>

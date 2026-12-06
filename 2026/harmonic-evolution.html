@@ -1,0 +1,996 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harmonic Evolution</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px;background:#10121a;color:#eee;font-family:system-ui}
+main{max-width:900px;margin:auto}
+h1{color:#bba5ff}
+.panel{background:#1b1e2a;border:1px solid #34364b;border-radius:13px;padding:18px;margin:15px 0}
+button,select{background:#383651;color:white;border:1px solid #666080;border-radius:7px;padding:10px;margin:4px}
+button.main{background:#725bce}
+.control{display:grid;grid-template-columns:140px 1fr 55px;gap:10px;margin:13px 0;align-items:center}
+input{width:100%;accent-color:#ad94ff}
+.value{color:#bbaaff;text-align:right}
+canvas{width:100%;height:190px;background:#10121a;border-radius:8px}
+.small{color:#9296ac;font-size:12px}
+#status{color:#bbaaff}
+#log{max-height:260px;overflow:auto;font:12px monospace;line-height:1.9}
+.progress{height:9px;background:#303044;border-radius:8px;overflow:hidden}
+#bar{height:100%;width:0;background:linear-gradient(90deg,#7457c9,#c5a7ff)}
+.note{display:inline-block;padding:5px 8px;margin:3px;background:#38304f;border-radius:5px;color:#d3baff}
+</style>
+</head>
+<body>
+<main>
+<h1>✳ Harmonic Evolution</h1>
+<p>Generate music with math! Sounds kind of good.</p>
+<p class="small">Random note generation, historical harmonic optimization and evolving microtonal tuning.</p>
+
+<div class="panel">
+<h3>Composition</h3>
+<button class="main" id="generate">Generate evolution</button>
+<button id="play">▶ Play</button>
+<button id="stop">■ Stop</button>
+<p id="status">Ready.</p>
+<div class="progress"><div id="bar"></div></div>
+<p class="small" id="progress">0%</p>
+</div>
+
+<div class="panel">
+<h3>Settings</h3>
+<div id="controls"></div>
+</div>
+
+<div class="panel">
+<h3>Generated notes</h3>
+<div id="notes"></div>
+</div>
+
+<div class="panel">
+<h3>Frequency landscape</h3>
+<canvas id="graph" width="900" height="190"></canvas>
+</div>
+
+<div class="panel">
+<h3>Harmonic spectrum</h3>
+<canvas id="spectrum" width="900" height="190"></canvas>
+</div>
+
+<div class="panel">
+<h3>Optimization history</h3>
+<div id="log"></div>
+</div>
+</main>
+
+<script>
+
+const $=id=>document.getElementById(id);
+
+const settings={
+ notes:30,harmonics:24,decay:1.2,
+ duration:1,overlap:50,iterations:120,
+ variation:350,historyWeight:65,
+ targetWeight:3,volume:30
+};
+
+const ranges={
+ notes:[4,80,1],harmonics:[1,64,1],
+ decay:[.3,2.5,.05],duration:[.3,3,.1],
+ overlap:[0,90,5],iterations:[20,300,10],
+ variation:[50,1200,25],
+ historyWeight:[0,100,5],
+ targetWeight:[0,50,1],volume:[0,100,1]
+};
+
+let song=[];
+let audio=null,master=null,sources=[];
+let token=0,generating=false;
+let generationTimer=null;
+
+// --------------------------------------------------
+// SETTINGS
+// --------------------------------------------------
+
+for(const [k,r] of Object.entries(ranges)){
+
+ const d=document.createElement('div');
+ d.className='control';
+
+ d.innerHTML=`
+  <label>${k}</label>
+  <input id="${k}" type="range"
+   min="${r[0]}" max="${r[1]}"
+   step="${r[2]}" value="${settings[k]}">
+  <span class="value" id="${k}V">${settings[k]}</span>
+ `;
+
+ $('controls').appendChild(d);
+
+ $(k).oninput=()=>{
+
+  settings[k]=+$(k).value;
+  $(k+'V').textContent=settings[k];
+
+  // Invalidate spectra when harmonic settings change.
+  if(k==='harmonics'||k==='decay'){
+   song.forEach(n=>n.spectrum=null);
+   drawSpectrum();
+  }
+
+  if(k==='volume'&&master){
+   master.gain.setTargetAtTime(
+    settings.volume/100,audio.currentTime,.03
+   );
+  }
+ };
+}
+
+// --------------------------------------------------
+// MUSIC UTILITIES
+// --------------------------------------------------
+
+const names=[
+ 'C','C#','D','D#','E','F',
+ 'F#','G','G#','A','A#','B'
+];
+
+function midiFrequency(m){
+ return 440*Math.pow(2,(m-69)/12);
+}
+
+function noteName(m){
+ return names[m%12]+(Math.floor(m/12)-1);
+}
+
+function randomNote(){
+ return 48+Math.floor(Math.random()*36);
+}
+
+function amplitude(n){
+ return 1/Math.pow(n,settings.decay);
+}
+
+function randomBetween(a,b){
+ return a+Math.random()*(b-a);
+}
+
+function shuffle(array){
+
+ for(let i=array.length-1;i>0;i--){
+
+  const j=Math.floor(Math.random()*(i+1));
+
+  [array[i],array[j]]=[array[j],array[i]];
+ }
+
+ return array;
+}
+
+// --------------------------------------------------
+// CACHED HARMONIC SPECTRA
+// --------------------------------------------------
+
+function makeSpectrum(freq){
+
+ const result=new Float64Array(settings.harmonics*2);
+
+ for(let i=1;i<=settings.harmonics;i++){
+
+  result[(i-1)*2]=freq*i;
+  result[(i-1)*2+1]=amplitude(i);
+ }
+
+ return result;
+}
+
+function getSpectrum(note){
+
+ if(!note.spectrum){
+  note.spectrum=makeSpectrum(note.freq);
+ }
+
+ return note.spectrum;
+}
+
+function roughness(f1,f2,a1,a2){
+
+ const low=Math.min(f1,f2);
+
+ const x=.24*Math.abs(f1-f2)/(.021*low+19);
+
+ return Math.max(
+  0,
+  Math.exp(-3.5*x)-Math.exp(-5.75*x)
+ )*a1*a2;
+}
+
+function dissonanceCached(a,b){
+
+ let score=0,norm=0;
+
+ for(let i=0;i<a.length;i+=2){
+
+  const f1=a[i],a1=a[i+1];
+
+  for(let j=0;j<b.length;j+=2){
+
+   const f2=b[j],a2=b[j+1];
+
+   score+=roughness(f1,f2,a1,a2);
+   norm+=a1*a2;
+  }
+ }
+
+ return norm?score/norm:0;
+}
+
+function dissonanceNotes(a,b){
+
+ return dissonanceCached(
+  getSpectrum(a),
+  getSpectrum(b)
+ );
+}
+
+// --------------------------------------------------
+// TEMPORAL OVERLAP
+// --------------------------------------------------
+
+
+function overlapWeight(a,b){
+
+ const aEnd=a.start+a.duration;
+ const bEnd=b.start+b.duration;
+
+ const overlap=Math.max(
+  0,
+  Math.min(aEnd,bEnd)-Math.max(a.start,b.start)
+ );
+
+ const union=
+  Math.max(aEnd,bEnd)-Math.min(a.start,b.start);
+
+ const actualOverlap=union>0?overlap/union:0;
+
+ // Distance between the two playing intervals.
+ const gap=Math.max(
+  0,
+  Math.max(a.start,b.start)-Math.min(aEnd,bEnd)
+ );
+
+ // Nearby notes retain harmonic influence.
+ const proximityRange=settings.duration*2.5;
+
+ const proximity=Math.exp(
+  -gap/Math.max(.001,proximityRange)
+ );
+
+ // Overlapping notes receive full influence.
+ // Nearby non-overlapping notes receive reduced influence.
+ return Math.max(
+  actualOverlap,
+  proximity*.45
+ );
+}
+
+
+// --------------------------------------------------
+// PAIRWISE ENERGY CACHE
+// --------------------------------------------------
+
+// Pairwise interaction values are cached.
+// Only pairs involving a changed note are recalculated.
+
+let pairCache=[];
+
+function ensurePairCache(){
+
+ while(pairCache.length<song.length){
+  pairCache.push([]);
+ }
+}
+
+function getPair(i,j){
+
+ return i<j?pairCache[i][j]:pairCache[j][i];
+}
+
+function setPair(i,j,value){
+
+ if(i>j)[i,j]=[j,i];
+
+ pairCache[i][j]=value;
+}
+
+function calculatePair(i,j){
+
+ const a=song[i];
+ const b=song[j];
+
+ const temporal=overlapWeight(a,b);
+
+ if(!temporal)return 0;
+
+ return temporal*dissonanceNotes(a,b);
+}
+
+function updatePairs(index){
+
+ ensurePairCache();
+
+ let total=0;
+
+ for(let j=0;j<song.length;j++){
+
+  if(j===index)continue;
+
+  const value=calculatePair(index,j);
+
+  setPair(index,j,value);
+
+  total+=value;
+ }
+
+ return total;
+}
+
+function initializePairs(){
+
+ pairCache=[];
+
+ for(let i=0;i<song.length;i++){
+
+  pairCache.push([]);
+
+  for(let j=i+1;j<song.length;j++){
+
+   pairCache[i][j]=calculatePair(i,j);
+  }
+ }
+}
+
+function totalPairEnergy(){
+
+ let total=0;
+
+ for(let i=0;i<song.length;i++){
+
+  for(let j=i+1;j<song.length;j++){
+
+   total+=getPair(i,j)||0;
+  }
+ }
+
+ return total;
+}
+
+// --------------------------------------------------
+// TARGET ENERGY
+// --------------------------------------------------
+
+function targetEnergy(note,freq){
+
+ const distance=Math.log(freq/note.target);
+
+ return distance*distance*
+  settings.targetWeight/100;
+}
+
+function noteEnergy(index,freq){
+
+ const note=song[index];
+
+ let interaction=0;
+
+ for(let j=0;j<song.length;j++){
+
+  if(j===index)continue;
+
+  const other=song[j];
+
+  const temporal=overlapWeight(note,other);
+
+  if(!temporal)continue;
+
+  interaction+=temporal*dissonanceCached(
+   makeSpectrum(freq),
+   getSpectrum(other)
+  );
+ }
+
+ const historical=interaction/Math.max(1,song.length-1);
+
+ return historical*settings.historyWeight/100+
+  targetEnergy(note,freq);
+}
+
+// --------------------------------------------------
+// INCREMENTAL ENERGY
+// --------------------------------------------------
+
+// Evaluate a proposed frequency without changing the
+// existing composition or invalidating its cached data.
+
+function proposedEnergy(index,freq){
+
+ const note=song[index];
+
+ let interaction=0;
+
+ const candidateSpectrum=makeSpectrum(freq);
+
+ for(let j=0;j<song.length;j++){
+
+  if(j===index)continue;
+
+  const other=song[j];
+
+  const temporal=overlapWeight(note,other);
+
+  if(!temporal)continue;
+
+  interaction+=temporal*dissonanceCached(
+   candidateSpectrum,
+   getSpectrum(other)
+  );
+ }
+
+ const historical=interaction/Math.max(1,song.length-1);
+
+ return historical*settings.historyWeight/100+
+  targetEnergy(note,freq);
+}
+
+// --------------------------------------------------
+// ADAPTIVE OPTIMIZATION
+// --------------------------------------------------
+
+function optimizationRounds(count){
+
+ return Math.max(
+  5,
+  Math.round(
+   settings.iterations*.17/Math.sqrt(count)
+  )
+ );
+}
+
+// Determine which older notes are most affected
+// by the newest note.
+
+
+function affectedNotes(newIndex){
+
+ const result=[];
+
+ for(let i=0;i<song.length;i++){
+
+  if(i===newIndex)continue;
+
+  const temporal=overlapWeight(
+   song[i],
+   song[newIndex]
+  );
+
+  // Include nearby notes even without overlap.
+  if(temporal<.01)continue;
+
+  const conflict=dissonanceNotes(
+   song[i],
+   song[newIndex]
+  );
+
+  result.push({
+   index:i,
+   conflict:conflict*temporal,
+   temporal
+  });
+ }
+
+ return result.sort(
+  (a,b)=>b.conflict-a.conflict
+ );
+}
+
+
+// --------------------------------------------------
+// RANDOMIZED NOTE OPTIMIZATION
+// --------------------------------------------------
+
+function optimizeNote(index,temperature,range){
+
+ const note=song[index];
+
+ const original=note.freq;
+
+ let current=original;
+ let currentEnergy=proposedEnergy(index,current);
+
+ let best=current;
+ let bestEnergy=currentEnergy;
+
+ // Randomized candidate search.
+ for(let trial=0;trial<3;trial++){
+
+  const proposal=current*Math.exp(
+   randomBetween(-range,range)
+  );
+
+  const energy=proposedEnergy(index,proposal);
+
+  const delta=energy-currentEnergy;
+
+  if(delta<0||
+     Math.random()<Math.exp(-delta/temperature)){
+
+   current=proposal;
+   currentEnergy=energy;
+  }
+
+  if(currentEnergy<bestEnergy){
+
+   best=current;
+   bestEnergy=currentEnergy;
+  }
+ }
+
+ // Update actual frequency and invalidate only this note.
+ note.freq=best;
+ note.spectrum=null;
+
+ updatePairs(index);
+
+ return bestEnergy;
+}
+
+// --------------------------------------------------
+// GLOBAL REFINEMENT
+// --------------------------------------------------
+
+function globalRefinement(rounds){
+
+ if(song.length<2)return;
+
+ const original=song.map(n=>n.freq);
+
+ let best=original.slice();
+ let bestEnergy=totalPairEnergy();
+
+ for(let round=0;round<rounds;round++){
+
+  const progress=round/Math.max(1,rounds);
+
+  const temperature=.008*(1-progress)+.0002;
+
+  const range=settings.variation/1200*
+   Math.LN2*(1-progress*.7);
+
+  const order=shuffle(
+   Array.from({length:song.length},(_,i)=>i)
+  );
+
+  for(const index of order){
+
+   optimizeNote(index,temperature,range);
+  }
+
+  const energy=totalPairEnergy();
+
+  if(energy<bestEnergy){
+
+   bestEnergy=energy;
+   best=song.map(n=>n.freq);
+  }
+ }
+
+ // Restore best composition.
+ song.forEach((n,i)=>{
+  n.freq=best[i];
+  n.spectrum=null;
+ });
+
+ initializePairs();
+}
+
+// --------------------------------------------------
+// MAIN EVOLUTION
+// --------------------------------------------------
+
+async function generate(){
+
+ if(generating)return;
+
+ stop();
+
+ generating=true;
+ song=[];
+ pairCache=[];
+
+ $('notes').innerHTML='';
+ $('log').innerHTML='';
+ $('bar').style.width='0%';
+ $('progress').textContent='0%';
+
+ $('generate').disabled=true;
+
+ const id=++token;
+
+ // Random spacing between successive note starts.
+ const baseInterval=settings.duration*
+  (1-settings.overlap/100);
+
+ for(let i=0;i<settings.notes;i++){
+
+  if(id!==token)return;
+
+  const midi=randomNote();
+  const target=midiFrequency(midi);
+
+  // Independent random note durations.
+  const duration=settings.duration*
+   randomBetween(.55,2);
+
+  const note={
+
+   midi,
+   name:noteName(midi),
+
+   target,
+
+   freq:target*Math.exp(
+    randomBetween(-1,1)*
+    settings.variation/1200*Math.LN2
+   ),
+
+   start:i*baseInterval,
+
+   duration,
+
+   spectrum:null,
+   score:0
+  };
+
+  song.push(note);
+
+  // New note's relationships are calculated once.
+  ensurePairCache();
+  updatePairs(i);
+
+  // Conflict-driven older-note selection.
+  const affected=affectedNotes(i);
+
+  const rounds=optimizationRounds(song.length);
+
+  const temperature=.01;
+  const range=settings.variation/1200*Math.LN2;
+
+  // Prioritize high-conflict notes.
+  const priorityCount=Math.min(
+   affected.length,
+   Math.max(3,Math.ceil(affected.length*.35))
+  );
+
+  const priority=affected.slice(0,priorityCount);
+
+  // Randomly sample some less-affected notes too.
+  const remaining=shuffle(
+   affected.slice(priorityCount)
+  );
+
+  const randomCount=Math.ceil(affected.length*.2);
+
+  const selected=[
+   ...priority,
+   ...remaining.slice(0,randomCount)
+  ];
+
+  // Optimize the new note first.
+  for(let r=0;r<rounds;r++){
+
+   const progress=r/rounds;
+
+   optimizeNote(
+    i,
+    temperature*(1-progress*.7),
+    range*(1-progress*.7)
+   );
+
+   // Revisit selected older notes in randomized order.
+   const order=shuffle(
+    selected.map(n=>n.index)
+   );
+
+   for(const index of order){
+
+    optimizeNote(
+     index,
+     temperature*(1-progress*.7),
+     range*(1-progress*.7)
+    );
+   }
+  }
+
+  // Periodic global refinement.
+  if((i+1)%5===0||i===settings.notes-1){
+
+   globalRefinement(
+    Math.max(2,Math.ceil(rounds*.25))
+   );
+  }
+
+  // Store current global pair energy.
+  const energy=totalPairEnergy();
+
+  song.forEach(n=>n.score=energy);
+
+  const pct=Math.round(
+   (i+1)/settings.notes*100
+  );
+
+  $('bar').style.width=pct+'%';
+
+  $('progress').textContent=
+   pct+'% · '+(i+1)+' / '+settings.notes;
+
+  $('status').textContent=
+   'Evolving '+note.name+
+   ' · Revisiting '+selected.length+
+   ' older notes';
+
+  // Render once per new note, not per optimization trial.
+  showNotes();
+  showLog();
+  drawGraph();
+
+  await new Promise(resolve=>setTimeout(resolve,0));
+ }
+
+ if(id!==token)return;
+
+ generating=false;
+ $('generate').disabled=false;
+
+ $('status').textContent=
+  'Evolution complete · '+song.length+
+  ' notes · Global refinement finished';
+
+ drawSpectrum();
+ drawGraph();
+ showNotes();
+ showLog();
+}
+
+// --------------------------------------------------
+// DISPLAY
+// --------------------------------------------------
+
+function showNotes(){
+
+ $('notes').innerHTML=song.map((n,i)=>
+  `<span class="note">${i+1}. ${n.name} · ${n.freq.toFixed(2)} Hz · ${n.duration.toFixed(2)}s</span>`
+ ).join('');
+}
+
+function showLog(){
+
+ $('log').innerHTML=song.map((n,i)=>
+  `${i+1} | ${n.name} | ${n.freq.toFixed(4)} Hz | duration ${n.duration.toFixed(2)}s | energy ${n.score.toFixed(6)}`
+ ).join('<br>');
+}
+
+function drawGraph(){
+
+ const c=$('graph');
+ const ctx=c.getContext('2d');
+
+ ctx.clearRect(0,0,c.width,c.height);
+
+ if(!song.length)return;
+
+ const min=40,max=1100;
+
+ for(let i=0;i<5;i++){
+
+  const y=i*43;
+
+  ctx.strokeStyle='#343749';
+  ctx.beginPath();
+  ctx.moveTo(30,y);
+  ctx.lineTo(880,y);
+  ctx.stroke();
+ }
+
+ // Frequency curve.
+ ctx.strokeStyle='#aa91ff';
+ ctx.lineWidth=2;
+ ctx.beginPath();
+
+ song.forEach((n,i)=>{
+
+  const x=30+i*840/Math.max(1,settings.notes-1);
+  const y=180-(n.freq-min)/(max-min)*165;
+
+  i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+ });
+
+ ctx.stroke();
+
+ song.forEach((n,i)=>{
+
+  const x=30+i*840/Math.max(1,settings.notes-1);
+  const y=180-(n.freq-min)/(max-min)*165;
+
+  ctx.fillStyle='#d5baff';
+  ctx.beginPath();
+  ctx.arc(x,y,3,0,Math.PI*2);
+  ctx.fill();
+ });
+}
+
+function drawSpectrum(){
+
+ const c=$('spectrum');
+ const ctx=c.getContext('2d');
+
+ ctx.clearRect(0,0,c.width,c.height);
+
+ const w=800/settings.harmonics;
+
+ for(let i=1;i<=settings.harmonics;i++){
+
+  const h=amplitude(i)*155;
+
+  ctx.fillStyle=i===1?'#c5a5ff':'#7967ca';
+
+  ctx.fillRect(
+   25+(i-1)*w,
+   170-h,
+   w-3,
+   h
+  );
+ }
+}
+
+// --------------------------------------------------
+// AUDIO
+// --------------------------------------------------
+
+async function initAudio(){
+
+ if(!audio){
+
+  audio=new AudioContext();
+  master=audio.createGain();
+  master.connect(audio.destination);
+ }
+
+ await audio.resume();
+
+ master.gain.setTargetAtTime(
+  settings.volume/100,
+  audio.currentTime,
+  .03
+ );
+}
+
+function playNote(note,when){
+
+ const end=when+note.duration;
+
+ const env=audio.createGain();
+
+ env.gain.setValueAtTime(0,when);
+
+ env.gain.linearRampToValueAtTime(
+  .6,when+.04
+ );
+
+ env.gain.setValueAtTime(
+  .6,Math.max(when+.05,end-.08)
+ );
+
+ env.gain.linearRampToValueAtTime(0,end);
+
+ env.connect(master);
+
+ for(let i=1;i<=settings.harmonics;i++){
+
+  const f=note.freq*i;
+
+  if(f>audio.sampleRate*.45)break;
+
+  const osc=audio.createOscillator();
+  const gain=audio.createGain();
+
+  osc.type='sine';
+  osc.frequency.value=f;
+
+  gain.gain.value=amplitude(i);
+
+  osc.connect(gain);
+  gain.connect(env);
+
+  osc.start(when);
+  osc.stop(end+.02);
+
+  sources.push(osc);
+ }
+}
+
+async function play(){
+
+ if(generating)return;
+
+ if(!song.length){
+
+  await generate();
+
+  if(!song.length)return;
+ }
+
+ stop();
+
+ await initAudio();
+
+ const id=++token;
+ const start=audio.currentTime+.1;
+
+ song.forEach(n=>{
+  playNote(n,start+n.start);
+ });
+
+ $('status').textContent='Playing composition...';
+
+ const lastEnd=Math.max(
+  ...song.map(n=>n.start+n.duration)
+ );
+
+ setTimeout(()=>{
+
+  if(id===token){
+   $('status').textContent='Playback finished.';
+  }
+
+ },lastEnd*1000+200);
+}
+
+// --------------------------------------------------
+// STOP AND EVENTS
+// --------------------------------------------------
+
+function stop(){
+
+ token++;
+ generating=false;
+
+ sources.forEach(o=>{
+  try{o.stop()}catch(e){}
+ });
+
+ sources=[];
+
+ if(audio&&master){
+
+  master.gain.setTargetAtTime(
+   0,audio.currentTime,.02
+  );
+ }
+
+ $('generate').disabled=false;
+ $('status').textContent='Stopped.';
+}
+
+$('generate').onclick=generate;
+$('play').onclick=play;
+$('stop').onclick=stop;
+
+drawSpectrum();
+
+</script>
+</body>
+</html>

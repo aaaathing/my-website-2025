@@ -84,26 +84,6 @@
   <span>A place where I put some of my stuff since Jul 2025</span>
 </header>
 
-<div class="lists">
-  <div>
-    <a href="https://thingmaker.us.eu.org">Older website</a>
-    <a onclick="sendMsg()" href="#">send message</a>
-  </div>
-  <div>
-    <b>Profiles</b>
-    <a href="https://scratch.mit.edu/users/2-people">scratch</a> <a href="https://replit.com/@thingMaker">replit</a> <a href="https://github.com/aaaathing/">github</a>
-    <span>minecraft username: Aretorangtwo</span>
-  </div>
-</div>
-<script>
-  function sendMsg(){
-    let msg = prompt("message")
-    if(!msg) return
-    let who = prompt("who are you")
-    fetch("https://script.google.com/macros/s/AKfycbxAEIeNzzrUBimqqgL3DC0bCz77kiyJC4h8-qcgiBP8s8JcJ-s1tvQAEFEGRp1MjlZeLw/exec",{method:"POST",body: "from my-website-2025, "+who+": "+msg}).then(r=>r.text()).then(alert).catch(alert)
-  }
-</script>
-
 <div class="post-grid">
   {% assign posts = site.pages | where: "layout", "post" | sort: "date" | reverse %}
   {% for post in posts %}
