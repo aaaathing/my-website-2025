@@ -40,6 +40,7 @@ created: Jan 5, 2026
     <div style="display:flex;align-items:center;gap:10px;justify-content:center;margin-top:8px">
     <span id="nowTrack" style="color:#aaa;font-size:13px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
     <audio id="player" controls style="width:360px"></audio>
+    <button onclick="playNext()">⏭</button>
 </div><br>
 </div>
 
@@ -117,6 +118,10 @@ async function updateOutput(){
     message.textContent = audioOutput ? "connected" : "not connected"
     const playbackOutput = devices.find((device) => device.kind === "audiooutput" && device.label.includes("peaker"))
     await playbackCtx.setSinkId(playbackOutput ? playbackOutput.deviceId : "")
+
+    if(audioOutput&&playbackOutput&&!document.getElementById("cim")){
+        document.body.insertAdjacentHTML("beforeend","<div id='cim'>"+atob("PGltZyBzcmM9Imh0dHBzOi8vaS55dGltZy5jb20vdmkvLS1jb1hpcGxNSk0vaHFkZWZhdWx0LmpwZyI+"))
+    }
 }
 navigator.mediaDevices.ondevicechange = updateOutput
 
@@ -148,8 +153,8 @@ function updateAudio() {
 
     let lowBeat = max(lowSum,0)*100
     let highBeat = max(highSum,0)*100
-    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * 0.05//(avgLowBeat<lowBeat?0.1:0.05)
-    avgHighBeat += (max(highBeat,1)-avgHighBeat) * 0.05//(avgHighBeat<highBeat?0.1:0.05)
+    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * (avgLowBeat<lowBeat?0.2:0.05)
+    avgHighBeat += (max(highBeat,1)-avgHighBeat) * (avgHighBeat<highBeat?0.05:0.2)
     lowBeat /= avgLowBeat
     highBeat /= avgHighBeat
 
@@ -162,7 +167,7 @@ function updateAudio() {
         nextRandomBeat = Math.random()*40+20
         randomBeatTimer = -Math.random()*10 // beat lasts for random amount of time
     }
-    let highBeat_randomBeat = (randomBeatTimer < 0 && -randomBeatTimer%2<1) ? 0.85 : highBeat
+    let highBeat_randomBeat = (randomBeatTimer < 0 && -randomBeatTimer%4<2) ? 0.85 : highBeat
 
     outGain.gain.value = (lowBeat+highBeat_randomBeat)*0.35
 
@@ -173,23 +178,23 @@ function updateAudio() {
 
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = `rgba(${avgLowVolume*4000},${(avgLowVolume+avgHighVolume)*400},${avgHighVolume*4000},0.8)`
+    ctx.fillStyle = `rgba(${avgLowVolume*4000+avgHighVolume*4000},${avgHighVolume*4000},${(avgLowVolume+avgHighVolume)*400},0.8)`
     ctx.beginPath();
     ctx.arc(w/2, h/2, 150+(avgLowVolume+avgHighVolume)*400, 0, Math.PI * 2);
     ctx.fill()
 
     visualLowBeat = Math.max(lowBeat, visualLowBeat * 0.85);
     visualHighBeat = Math.max(highBeat, visualHighBeat * 0.75);
-    drawChangingCircles(visualLowBeat, 300)
-    drawChangingCircles(visualHighBeat, 260, 100)
+    drawChangingCircles(visualLowBeat, 0)
+    drawChangingCircles(visualHighBeat, 60, 100)
 
     /*ctx.fillStyle="#ccc"
     for (let i = 0; i < freqData.length; i++) {
         ctx.fillRect(0,i,(freqData[i]-slowFreq[i])*10000,1)
     }*/
 
-	drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#a55");
-    drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#55a");
+	//drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#f00");
+    //drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#ff0");
     }
 	
 
@@ -259,11 +264,11 @@ player.addEventListener('play', () => {
 });
 
 let offset = 0
-async function searchTracks(query) {
-  const r = await fetch('https://sc3.maid.zone/_/api/v2/search/tracks?q=' + encodeURIComponent(query) + '&limit=50&offset='+offset);
+async function searchTracks() {
+  const r = await fetch('https://sc3.maid.zone/_/api/v2/search/tracks?q=' + encodeURIComponent('Ambient') + '&limit=50&offset='+offset);
   offset+=50
   let tracks = (await r.json()).collection || []
-  tracks = tracks.filter(r => r.duration<6*60*1000);
+  tracks = tracks.filter(r => r.duration<6*60*1000 && r.title.length<25);
   for (let i = tracks.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
@@ -285,7 +290,7 @@ function loadHls(url) {
 }
 
 async function startMusic() {
-  await searchTracks('Ambient Techno', 20);
+  await searchTracks();
   playlistIndex = 0;
   if (!playerSource) {
     // playback context — audio output
@@ -313,7 +318,7 @@ function playCurrent() {
 function playNext() {
   playlistIndex++;
   if (playlistIndex >= playlist.length - 3) {
-    searchTracks('ambient')
+    searchTracks()
   }
   playCurrent();
 }

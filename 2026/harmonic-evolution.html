@@ -72,7 +72,7 @@ canvas{width:100%;height:190px;background:#10121a;border-radius:8px}
 const $=id=>document.getElementById(id);
 
 const settings={
- notes:30,harmonics:24,decay:1.2,
+ notes:80,harmonics:5,decay:0.5,maxDissonance: 0.015,
  duration:1,overlap:50,iterations:120,
  variation:350,historyWeight:65,
  targetWeight:3,volume:30
@@ -80,7 +80,7 @@ const settings={
 
 const ranges={
  notes:[4,80,1],harmonics:[1,64,1],
- decay:[.3,2.5,.05],duration:[.3,3,.1],
+ decay:[.3,2.5,.05],duration:[.3,3,.1],maxDissonance:[0.001,0.15,0.001],
  overlap:[0,90,5],iterations:[20,300,10],
  variation:[50,1200,25],
  historyWeight:[0,100,5],
@@ -502,19 +502,16 @@ function affectedNotes(newIndex){
 // RANDOMIZED NOTE OPTIMIZATION
 // --------------------------------------------------
 
-function optimizeNote(index,temperature,range){
+function optimizeNote(index,temperature,range,updateCache=true){
 
  const note=song[index];
 
- const original=note.freq;
-
- let current=original;
+ let current=note.freq;
  let currentEnergy=proposedEnergy(index,current);
 
  let best=current;
  let bestEnergy=currentEnergy;
 
- // Randomized candidate search.
  for(let trial=0;trial<3;trial++){
 
   const proposal=current*Math.exp(
@@ -539,13 +536,118 @@ function optimizeNote(index,temperature,range){
   }
  }
 
- // Update actual frequency and invalidate only this note.
  note.freq=best;
+ note.spectrum=null;
+
+ if(updateCache){
+  updatePairs(index);
+ }
+
+ return bestEnergy;
+}
+
+function measureNoteDissonance(index){
+
+ const note=song[index];
+
+ let total=0;
+ let weight=0;
+
+ for(let j=0;j<song.length;j++){
+
+  if(j===index)continue;
+
+  const other=song[j];
+
+  const temporal=overlapWeight(note,other);
+
+  if(temporal<.01)continue;
+
+  total+=temporal*dissonanceNotes(note,other);
+  weight+=temporal;
+ }
+
+ return weight>0?total/weight:0;
+}
+
+function optimizeNewNote(index){
+
+ const note=song[index];
+
+ const rounds=optimizationRounds(song.length);
+
+ const temperature=.01;
+
+ const initialRange=
+  settings.variation/1200*Math.LN2;
+
+ const maxAttempts=50;
+
+ let bestFrequency=note.freq;
+ let bestDissonance=Infinity;
+
+ for(let attempt=0;attempt<maxAttempts;attempt++){
+
+  // Try a fresh candidate.
+  if(attempt>0){
+
+   note.freq=note.target*Math.exp(
+    randomBetween(-1,1)*
+    settings.variation/1200*Math.LN2
+   );
+
+   note.spectrum=null;
+  }
+
+  // Optimize the new note independently.
+  for(let r=0;r<rounds;r++){
+
+   const progress=r/rounds;
+
+   optimizeNote(
+    index,
+    temperature*(1-progress*.7),
+    initialRange*(1-progress*.7),
+    false
+   );
+  }
+
+  // Measure dissonance only after optimization.
+  const dissonance=measureNoteDissonance(index);
+
+  if(dissonance<bestDissonance){
+
+   bestDissonance=dissonance;
+   bestFrequency=note.freq;
+  }
+
+  // Accept only sufficiently consonant candidates.
+  if(dissonance<=settings.maxDissonance){
+
+   note.freq=bestFrequency;
+   note.spectrum=null;
+
+   updatePairs(index);
+
+   return {
+    accepted:true,
+    attempts:attempt+1,
+    dissonance
+   };
+  }
+ }
+
+ // No candidate passed: retain the least dissonant candidate.
+ note.freq=bestFrequency;
  note.spectrum=null;
 
  updatePairs(index);
 
- return bestEnergy;
+ return {
+  accepted:false,
+  attempts:maxAttempts,
+  dissonance:bestDissonance
+ };
 }
 
 // --------------------------------------------------
@@ -657,63 +759,99 @@ async function generate(){
 
   song.push(note);
 
-  // New note's relationships are calculated once.
-  ensurePairCache();
-  updatePairs(i);
+// Initialize pair cache for the new note.
+ensurePairCache();
 
-  // Conflict-driven older-note selection.
-  const affected=affectedNotes(i);
+// --------------------------------------------------
+// PHASE 1: OPTIMIZE NEW NOTE
+// --------------------------------------------------
 
-  const rounds=optimizationRounds(song.length);
+$('status').textContent=
+ 'Optimizing new note '+(i+1);
 
-  const temperature=.01;
-  const range=settings.variation/1200*Math.LN2;
+const result=optimizeNewNote(i);
 
-  // Prioritize high-conflict notes.
-  const priorityCount=Math.min(
-   affected.length,
-   Math.max(3,Math.ceil(affected.length*.35))
+if(!result.accepted){
+
+ song.pop();
+
+ $('status').textContent=
+  'Could not find an acceptable note. '+
+  'Increase maximum dissonance or variation.';
+
+ generating=false;
+ $('generate').disabled=false;
+
+ drawSpectrum();
+ drawGraph();
+ showNotes();
+ showLog();
+ return;
+}
+
+// --------------------------------------------------
+// PHASE 2: CALCULATE AFFECTED OLDER NOTES
+// --------------------------------------------------
+
+// This happens AFTER the new note has been optimized
+// and accepted.
+
+const affected=affectedNotes(i);
+
+const rounds=optimizationRounds(song.length);
+
+const temperature=.01;
+const range=settings.variation/1200*Math.LN2;
+
+// Prioritize high-conflict older notes.
+const priorityCount=Math.min(
+ affected.length,
+ Math.max(3,Math.ceil(affected.length*.35))
+);
+
+const priority=affected.slice(0,priorityCount);
+
+const remaining=shuffle(
+ affected.slice(priorityCount)
+);
+
+const randomCount=Math.ceil(affected.length*.2);
+
+const selected=[
+ ...priority,
+ ...remaining.slice(0,randomCount)
+];
+
+// --------------------------------------------------
+// PHASE 3: OPTIMIZE AFFECTED OLDER NOTES
+// --------------------------------------------------
+
+for(let r=0;r<rounds;r++){
+
+ const progress=r/rounds;
+
+ const currentTemperature=
+  temperature*(1-progress*.7);
+
+ const currentRange=
+  range*(1-progress*.7);
+
+ // The new note is now fixed.
+ // Only older affected notes are optimized.
+
+ const order=shuffle(
+  selected.map(n=>n.index)
+ );
+
+ for(const index of order){
+
+  optimizeNote(
+   index,
+   currentTemperature,
+   currentRange
   );
-
-  const priority=affected.slice(0,priorityCount);
-
-  // Randomly sample some less-affected notes too.
-  const remaining=shuffle(
-   affected.slice(priorityCount)
-  );
-
-  const randomCount=Math.ceil(affected.length*.2);
-
-  const selected=[
-   ...priority,
-   ...remaining.slice(0,randomCount)
-  ];
-
-  // Optimize the new note first.
-  for(let r=0;r<rounds;r++){
-
-   const progress=r/rounds;
-
-   optimizeNote(
-    i,
-    temperature*(1-progress*.7),
-    range*(1-progress*.7)
-   );
-
-   // Revisit selected older notes in randomized order.
-   const order=shuffle(
-    selected.map(n=>n.index)
-   );
-
-   for(const index of order){
-
-    optimizeNote(
-     index,
-     temperature*(1-progress*.7),
-     range*(1-progress*.7)
-    );
-   }
-  }
+ }
+}
 
   // Periodic global refinement.
   if((i+1)%5===0||i===settings.notes-1){
@@ -738,9 +876,12 @@ async function generate(){
    pct+'% · '+(i+1)+' / '+settings.notes;
 
   $('status').textContent=
-   'Evolving '+note.name+
-   ' · Revisiting '+selected.length+
-   ' older notes';
+ 'Evolving '+note.name+
+ ' · New note dissonance: '+
+ result.dissonance.toFixed(5)+
+ ' · Attempts: '+result.attempts+
+ ' · Revisiting '+selected.length+
+ ' older notes';
 
   // Render once per new note, not per optimization trial.
   showNotes();
