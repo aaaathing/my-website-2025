@@ -57,8 +57,9 @@ const playbackCtx = new AudioContext({ latencyHint: 'playback' });
 const analyser = audioContext.createAnalyser();
 analyser.fftSize = 2048;
 analyser.smoothingTimeConstant = 0.25
-const freqData = new Float32Array(analyser.frequencyBinCount);
-const slowFreq = new Float32Array(analyser.frequencyBinCount);
+let freqData = new Float32Array(analyser.frequencyBinCount);
+let prevFreq = new Float32Array(analyser.frequencyBinCount);
+let slowFreq = new Float32Array(analyser.frequencyBinCount);
 
 const delayNode = playbackCtx.createDelay(0.5);
 delayNode.delayTime.value = 0.15;
@@ -130,8 +131,11 @@ let avgLowBeat = 0, avgHighBeat = 0
 let randomBeatTimer = 0, nextRandomBeat = 20
 let avgLowVolume = 0, avgHighVolume = 0
 let visualLowBeat = 0, visualHighBeat = 0
+let slowLowVolume = 0, slowHighVolume = 0
 let shown = true
 function updateAudio() {
+    let temp=freqData;
+    freqData = prevFreq; prevFreq = temp
     analyser.getFloatFrequencyData(freqData)
     const nyquist = audioContext.sampleRate / 2;
     const lowEnd   = Math.floor(150 / nyquist * freqData.length);
@@ -143,9 +147,9 @@ function updateAudio() {
         let freq = freqData[i] = dbToLinear(freqData[i])
         if(i < lowEnd) lowVolume += freq
         else highVolume += freq
-        slowFreq[i] += (freq - slowFreq[i]) * (freq > slowFreq[i] ? 0.1 : 0.02)
-        let change = freq - slowFreq[i]
-        if (change > slowFreq[i] * 0.25){
+        prevFreq[i] += (freq - prevFreq[i]) * (freq > prevFreq[i] ? 0.1 : 0.02)
+        let change = freq - prevFreq[i]*1.4
+        if (change > 0){
             if(i < lowEnd) lowSum += change
             else highSum += change
         }
@@ -153,13 +157,18 @@ function updateAudio() {
 
     let lowBeat = max(lowSum,0)*100
     let highBeat = max(highSum,0)*100
-    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * (avgLowBeat<lowBeat?0.2:0.05)
-    avgHighBeat += (max(highBeat,1)-avgHighBeat) * (avgHighBeat<highBeat?0.05:0.2)
+    avgLowBeat += (max(lowBeat,1)-avgLowBeat) * (lowBeat>avgLowBeat ? 0.2 : 0.05)
+    avgHighBeat += (max(highBeat,1)-avgHighBeat) * (highBeat>avgHighBeat ? 0.2 : 0.05)
     lowBeat /= avgLowBeat
     highBeat /= avgHighBeat
 
     avgLowVolume += (lowVolume-avgLowVolume)*0.05
     avgHighVolume += (highVolume-avgHighVolume)*0.05
+
+    slowLowVolume += (avgLowVolume-slowLowVolume)*0.05
+    slowHighVolume += (avgHighVolume-slowHighVolume)*0.05
+    lowBeat += Math.max(0,(avgLowVolume-slowLowVolume)/Math.max(0.1,slowLowVolume)*3-0.2)
+    highBeat += Math.max(0,(avgHighVolume-slowHighVolume)/Math.max(0.1,slowHighVolume)*3-0.2)
 
     randomBeatTimer++
     if(highBeat>0.85) randomBeatTimer = 0
@@ -193,8 +202,8 @@ function updateAudio() {
         ctx.fillRect(0,i,(freqData[i]-slowFreq[i])*10000,1)
     }*/
 
-	//drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#f00");
-    //drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#ff0");
+	drawMeter(w/2-50, 50, lowBeat, "lowBeat", 1, "#f00");
+    drawMeter(w/2+50, 50, highBeat_randomBeat, "highBeat", 1, "#ff0");
     }
 	
 
@@ -252,6 +261,7 @@ function drawChangingCircles(beat, baseHue, offset=0) {
 }
 
 // === music from sc3.maid.zone ===
+let scbase = "https://sc2.maid.zone"
 const player = document.getElementById('player');
 let playlist = [];
 let playlistIndex = 0;
@@ -265,7 +275,7 @@ player.addEventListener('play', () => {
 
 let offset = 0
 async function searchTracks() {
-  const r = await fetch('https://sc3.maid.zone/_/api/v2/search/tracks?q=' + encodeURIComponent('Ambient') + '&limit=50&offset='+offset);
+  const r = await fetch(scbase+'/_/api/v2/search/tracks?q=' + encodeURIComponent('Ambient') + '&limit=50&offset='+offset);
   offset+=50
   let tracks = (await r.json()).collection || []
   tracks = tracks.filter(r => r.duration<6*60*1000 && r.title.length<25);
@@ -312,7 +322,7 @@ function playCurrent() {
   const userPerm = t.user && t.user.permalink;
   if (!userPerm || !t.permalink) return;
   document.getElementById('nowTrack').textContent = t.title + ' — ' + (t.user.username || '');
-  loadHls('https://sc3.maid.zone/_/api/hls/' + userPerm + '/' + t.permalink);
+  loadHls(scbase+'/_/api/hls/' + userPerm + '/' + t.permalink);
 }
 
 function playNext() {

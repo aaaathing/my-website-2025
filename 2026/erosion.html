@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hydraulic Erosion Simulation</title>
+
+<style>
+body {
+  background: #111;
+  color: white;
+  font-family: Arial, sans-serif;
+  text-align: center;
+}
+
+canvas {
+  width: min(90vw, 640px);
+  height: auto;
+  image-rendering: pixelated;
+  border: 1px solid #444;
+}
+
+button {
+  padding: 10px 20px;
+  margin: 8px;
+  cursor: pointer;
+}
+
+p {
+  color: #aaa;
+}
+</style>
+</head>
+
+<body>
+
+<h2>Hydraulic Erosion</h2>
+<p>Fri 2026/12/11</p>
+<p>Since it is simultaneous, the effects are local. If it runs 100 steps, the effects travel 100 cells. It should be possible to tile together to make infinite eroded terrain.</p>
+
+<canvas id="c" width="100" height="100"></canvas>
+
+<br>
+
+<button onclick="run()">Simulate 100 steps</button>
+<button onclick="reset()">Reset</button>
+
+<p id="status">Ready</p>
+
+<script>
+
+const N = 100;
+const L = N * N;
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+let terrain;
+let water;
+let sediment;
+let flowAccum;
+
+let terrainMin = 0;
+let terrainMax = 1;
+
+// -----------------------------
+// SIMULATION PARAMETERS
+// -----------------------------
+
+const RAIN = 0.0015;
+const EVAPORATION = 0.015;
+
+const FLOW_RATE = 0.5;
+const FLOW_DT = 0.25;
+const MAX_TRANSFER = 0.25;
+
+const EROSION_RATE = 1;
+const DEPOSITION_RATE = 1;
+
+const EROSION_STRENGTH = 0.025;
+const SEDIMENT_CAPACITY = 0.25;
+
+const FLOW_MEMORY = 0.995;
+
+// -----------------------------
+// INDEXING
+// -----------------------------
+
+const idx = (x, y) => y * N + x;
+
+// -----------------------------
+// PROCEDURAL NOISE
+// -----------------------------
+  let{seedHash:seedHash,hash:hash,hash3:hash3,hash5:hash5}=(()=>{let e=21e8*Math.random()|0
+const t=1883677709,i=2034071983,a=668265263,r=374761393,{imul:s}=Math
+return{seedHash:t=>{e=0|t},hash:(n,o)=>{let l=0
+return l=e+r|0,l+=8,l+=s(n,i),l=s(l<<17|l>>15,a),l+=s(o,i),l=s(l<<17|l>>15,a),l^=l>>15,l*=t,l^=l>>13,l*=i,l^=l>>16,l/2147483647},hash3:(n,o,l)=>{let h=0
+return h=e+r|0,h+=8,h+=s(n,i),h=s(h<<17|h>>15,a),h+=s(o,i),h=s(h<<17|h>>15,a),h+=s(l,i),h=s(h<<17|h>>15,a),h^=h>>15,h*=t,h^=h>>13,h*=i,h^=h>>16,h/2147483647},hash5:(n,o,l,h,g)=>{let c=0
+return c=e+r|0,c+=8,c+=s(n,i),c=s(c<<17|c>>15,a),c+=s(o,i),c=s(c<<17|c>>15,a),c+=s(l,i),c=s(c<<17|c>>15,a),c+=s(h,i),c=s(c<<17|c>>15,a),c+=s(g,i),c=s(c<<17|c>>15,a),c^=c>>15,c*=t,c^=c>>13,c*=i,c^=c>>16,c/2147483647}}})()
+
+function noise(x, y) {
+
+  let ix = Math.floor(x);
+  let iy = Math.floor(y);
+
+  let fx = x - ix;
+  let fy = y - iy;
+
+  fx = fx * fx * (3 - 2 * fx);
+  fy = fy * fy * (3 - 2 * fy);
+
+  let a = hash(ix, iy);
+  let b = hash(ix + 1, iy);
+  let c = hash(ix, iy + 1);
+  let d = hash(ix + 1, iy + 1);
+
+  return (
+    (a + (b - a) * fx) * (1 - fy) +
+    (c + (d - c) * fx) * fy
+  );
+}
+
+// -----------------------------
+// TERRAIN GENERATION
+// -----------------------------
+
+function generate() {
+
+  terrain = new Float32Array(L);
+  water = new Float32Array(L);
+  sediment = new Float32Array(L);
+  flowAccum = new Float32Array(L);
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      let h = 0;
+      let amp = 102;
+      let freq = 0.018;
+
+      for (let o = 0; o < 6; o++) {
+
+        h += noise(x * freq, y * freq) * amp;
+
+        amp *= 0.48;
+        freq *= 2;
+      }
+
+      // Broad mountain formations
+
+      let dx = (x - N / 2) / (N * 0.65);
+      let dy = (y - N / 2) / (N * 0.65);
+
+      let hills = Math.exp(
+        -(dx * dx + dy * dy) * 2
+      );
+
+      let ridge = noise(
+        x * 0.009,
+        y * 0.009
+      );
+
+      terrain[idx(x, y)] =
+        h * 0.8 +
+        hills * 5 +
+        ridge * 3;
+    }
+  }
+
+  updateTerrainRange();
+}
+
+function updateTerrainRange() {
+
+  terrainMin = Infinity;
+  terrainMax = -Infinity;
+
+  for (let i = 0; i < L; i++) {
+
+    terrainMin = Math.min(terrainMin, terrain[i]);
+    terrainMax = Math.max(terrainMax, terrain[i]);
+  }
+}
+
+// -----------------------------
+// CONSERVATIVE WATER FLUX
+// -----------------------------
+
+function solveWaterFlux() {
+
+  // 0 = left
+  // 1 = right
+  // 2 = up
+  // 3 = down
+
+  const flux = [
+    new Float32Array(L),
+    new Float32Array(L),
+    new Float32Array(L),
+    new Float32Array(L)
+  ];
+
+  const newWater = new Float32Array(L);
+
+  // Calculate all outgoing fluxes from
+  // the same unchanged water state.
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      const i = idx(x, y);
+
+      const surface = terrain[i] + water[i];
+
+      let proposed = [0, 0, 0, 0];
+      let totalOutgoing = 0;
+
+      for (let d = 0; d < 4; d++) {
+
+        let nx = x;
+        let ny = y;
+
+        if (d === 0) nx--;
+        if (d === 1) nx++;
+        if (d === 2) ny--;
+        if (d === 3) ny++;
+
+        // Closed boundaries
+
+        if (
+          nx < 0 || nx >= N ||
+          ny < 0 || ny >= N
+        ) continue;
+
+        const n = idx(nx, ny);
+
+        const difference =
+          surface - (terrain[n] + water[n]);
+
+        if (difference <= 0) continue;
+
+        // Proposed downhill flow
+
+        const amount = Math.min(
+          difference * FLOW_RATE * FLOW_DT,
+          difference * MAX_TRANSFER
+        );
+
+        proposed[d] = amount;
+        totalOutgoing += amount;
+      }
+
+      // Stability limiter:
+      // outgoing water cannot exceed available water.
+
+      const scale = totalOutgoing > water[i]
+        ? water[i] / totalOutgoing
+        : 1;
+
+      for (let d = 0; d < 4; d++) {
+        flux[d][i] = proposed[d] * scale;
+      }
+    }
+  }
+
+  // Apply all fluxes simultaneously.
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      const i = idx(x, y);
+
+      const outgoing =
+        flux[0][i] +
+        flux[1][i] +
+        flux[2][i] +
+        flux[3][i];
+
+      let incoming = 0;
+
+      if (x > 0)
+        incoming += flux[1][i - 1];
+
+      if (x < N - 1)
+        incoming += flux[0][i + 1];
+
+      if (y > 0)
+        incoming += flux[3][i - N];
+
+      if (y < N - 1)
+        incoming += flux[2][i + N];
+
+      newWater[i] = Math.max(
+        0,
+        water[i] - outgoing + incoming
+      );
+    }
+  }
+
+  // Return fluxes for sediment transport.
+
+  water = newWater;
+
+  return flux;
+}
+
+// -----------------------------
+// SEDIMENT TRANSPORT
+// -----------------------------
+
+function transportSediment(flux) {
+
+  const sedimentFlux = [
+    new Float32Array(L),
+    new Float32Array(L),
+    new Float32Array(L),
+    new Float32Array(L)
+  ];
+
+  const newSediment = new Float32Array(L);
+
+  // Calculate sediment flux from old sediment state.
+
+  for (let i = 0; i < L; i++) {
+
+    const concentration =
+      sediment[i] / (water[i] + 0.001);
+
+    let totalOutgoing = 0;
+
+    for (let d = 0; d < 4; d++) {
+
+      sedimentFlux[d][i] =
+        flux[d][i] * concentration;
+
+      totalOutgoing += sedimentFlux[d][i];
+    }
+
+    // Sediment conservation limiter.
+
+    const scale = totalOutgoing > sediment[i]
+      ? sediment[i] / totalOutgoing
+      : 1;
+
+    for (let d = 0; d < 4; d++) {
+      sedimentFlux[d][i] *= scale;
+    }
+  }
+
+  // Simultaneous sediment update.
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      const i = idx(x, y);
+
+      const outgoing =
+        sedimentFlux[0][i] +
+        sedimentFlux[1][i] +
+        sedimentFlux[2][i] +
+        sedimentFlux[3][i];
+
+      let incoming = 0;
+
+      if (x > 0)
+        incoming += sedimentFlux[1][i - 1];
+
+      if (x < N - 1)
+        incoming += sedimentFlux[0][i + 1];
+
+      if (y > 0)
+        incoming += sedimentFlux[3][i - N];
+
+      if (y < N - 1)
+        incoming += sedimentFlux[2][i + N];
+
+      newSediment[i] = Math.max(
+        0,
+        sediment[i] - outgoing + incoming
+      );
+    }
+  }
+
+  sediment = newSediment;
+}
+
+// -----------------------------
+// FLOW ACCUMULATION
+// -----------------------------
+
+function updateFlowAccumulation(flux) {
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      const i = idx(x, y);
+
+      const outgoing =
+        flux[0][i] +
+        flux[1][i] +
+        flux[2][i] +
+        flux[3][i];
+
+      let incoming = 0;
+
+      if (x > 0)
+        incoming += flux[1][i - 1];
+
+      if (x < N - 1)
+        incoming += flux[0][i + 1];
+
+      if (y > 0)
+        incoming += flux[3][i - N];
+
+      if (y < N - 1)
+        incoming += flux[2][i + N];
+
+      // Flow discharge is the actual water throughput.
+      // Memory makes persistent drainage paths visible.
+
+      const discharge = incoming + outgoing;
+
+      flowAccum[i] = Math.max(
+        flowAccum[i] * FLOW_MEMORY,
+        discharge
+      );
+    }
+  }
+}
+
+// -----------------------------
+// DISCHARGE-DRIVEN EROSION
+// -----------------------------
+
+function erodeTerrain() {
+
+  const erosionDelta = new Float32Array(L);
+
+  for (let y = 1; y < N - 1; y++) {
+    for (let x = 1; x < N - 1; x++) {
+
+      const i = idx(x, y);
+
+      // Local terrain gradient
+
+      const dx =
+        (terrain[i + 1] - terrain[i - 1]) * 0.5;
+
+      const dy =
+        (terrain[i + N] - terrain[i - N]) * 0.5;
+
+      const slope = Math.sqrt(dx * dx + dy * dy);
+
+      const discharge = flowAccum[i];
+
+      // Weak flow should not erode terrain.
+
+      if (discharge < 0.0001 || slope < 0.005) {
+        continue;
+      }
+
+      // Sediment carrying capacity increases
+      // with discharge and terrain slope.
+
+      const capacity =
+        SEDIMENT_CAPACITY *
+        discharge *
+        (0.15 + slope * 2.0);
+
+      if (sediment[i] < capacity) {
+
+        // Erosion
+
+        const amount = Math.min(
+          (capacity - sediment[i]) * EROSION_RATE,
+          10
+        );
+
+        erosionDelta[i] = -amount;
+
+      } else {
+
+        // Deposition
+
+        const amount = Math.min(
+          (sediment[i] - capacity) * DEPOSITION_RATE,
+          10
+        );
+
+        erosionDelta[i] = amount;
+      }
+    }
+  }
+
+  // Apply terrain and sediment changes together.
+
+  for (let i = 0; i < L; i++) {
+
+    const delta = erosionDelta[i];
+
+    terrain[i] += delta;
+    sediment[i] -= delta;
+
+    sediment[i] = Math.max(0, sediment[i]);
+  }
+}
+
+// -----------------------------
+// COMPLETE SIMULATION STEP
+// -----------------------------
+
+function simulateStep() {
+
+  // 1. Rainfall
+
+  for (let i = 0; i < L; i++) {
+    water[i] += RAIN;
+  }
+
+  // 2. Conservative simultaneous water solver
+
+  const flux = solveWaterFlux();
+
+  // 3. Track persistent drainage discharge
+
+  updateFlowAccumulation(flux);
+
+  // 4. Transport sediment simultaneously
+
+  transportSediment(flux);
+
+  // 5. Erode and deposit terrain
+
+  erodeTerrain();
+
+  // 6. Evaporation
+
+  for (let i = 0; i < L; i++) {
+    water[i] *= (1 - EVAPORATION);
+  }
+}
+
+// -----------------------------
+// TERRAIN RENDERING
+// -----------------------------
+
+function render() {
+
+  const img = ctx.createImageData(N, N);
+
+  // Fixed elevation color range.
+  // This prevents terrain from becoming blue
+  // simply because the minimum elevation changes.
+
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+
+      const i = idx(x, y);
+
+      const h = terrain[i];
+
+      const left = terrain[idx(Math.max(0, x - 1), y)];
+      const right = terrain[idx(Math.min(N - 1, x + 1), y)];
+
+      const up = terrain[idx(x, Math.max(0, y - 1))];
+      const down = terrain[idx(x, Math.min(N - 1, y + 1))];
+
+      const dx = (right - left) * 0.5;
+      const dy = (down - up) * 0.5;
+
+      const light = Math.max(
+        0.55,
+        Math.min(1.35, 1 + dx * 0.15 + dy * 0.15)
+      );
+
+      let r, g, b;
+
+      // Land elevation colors
+
+      if (h < 4) {
+
+        r = 90;
+        g = 112;
+        b = 76;
+
+      } else if (h < 8) {
+
+        r = 105;
+        g = 125;
+        b = 78;
+
+      } else if (h < 12) {
+
+        r = 120;
+        g = 115;
+        b = 78;
+
+      } else if (h < 17) {
+
+        r = 145;
+        g = 135;
+        b = 105;
+
+      } else {
+
+        r = 190;
+        g = 185;
+        b = 170;
+      }
+
+      // Actual water depth controls water color.
+
+      const depth = Math.max(
+        0,
+        Math.min(1, water[i] / 0.12)
+      );
+
+      const strength = depth * 0.9;
+
+      r = r * (1 - strength) + 20 * strength;
+      g = g * (1 - strength) + 80 * strength;
+      b = b * (1 - strength) + 180 * strength;
+
+      // Flow-channel highlight:
+      // subtle indication of concentrated drainage.
+
+      const channel = Math.max(
+        0,
+        Math.min(0.25, flowAccum[i] * 5)
+      );
+
+      r = r * (1 - channel * 0.25);
+      g = g * (1 - channel * 0.15);
+      b = b * (1 - channel * 0.05);
+
+      const p = i * 4;
+
+      img.data[p] = Math.min(255, r * light);
+      img.data[p + 1] = Math.min(255, g * light);
+      img.data[p + 2] = Math.min(255, b * light);
+      img.data[p + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+}
+
+// -----------------------------
+// SIMULATION CONTROLS
+// -----------------------------
+
+function run() {
+
+  const status = document.getElementById("status");
+
+  status.textContent = "Simulating 100 steps...";
+
+  for (let i = 0; i < 100; i++) {
+    simulateStep();
+  }
+
+  render();
+
+  status.textContent = "Finished: 100 / 100 steps";
+}
+
+function reset() {
+  seedHash(Date.now())
+
+  generate();
+  render();
+
+  document.getElementById("status").textContent =
+    "Terrain reset";
+}
+
+// -----------------------------
+// INITIALIZE
+// -----------------------------
+
+reset();
+
+</script>
+</body>
+</html>
